@@ -1,0 +1,16 @@
+# Test fixtures and comparison outputs (large binaries — supply your own locally)
+raw/
+lossy-dng-lr/
+lossy-dng-script/
+
+# Runtime state written next to an archive being converted
+.ldng-state/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Python / macOS cruft
+__pycache__/
+*.pyc
+*.tmp
+.DS_Store
