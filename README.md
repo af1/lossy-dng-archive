@@ -75,7 +75,7 @@ it: it removes each original the moment that one DNG passes validation, so
 you never get to review the finished set before the sources are gone. Convert
 first, `--verify`, look at the results, then delete on your own terms.
 
-## The 10TB run
+## Running it on a large archive
 
 ```bash
 # see what it would do first
