@@ -1,4 +1,4 @@
-# ldng-scripts
+# lossy-dng-archive
 
 Convert a photo archive to **lossy DNG, in place**, with the exact same specs
 as Lightroom's *Convert Photo to DNG* dialog — as a long-running, resumable
@@ -42,6 +42,38 @@ Conversion settings (defaults = the Lightroom dialog):
 
 On the test fixtures (61MP Sony ARW), output DNGs came out 60–75% smaller
 than the originals.
+
+## No warranty — verify before you delete anything
+
+**This software comes with absolutely no warranty of any kind.** It is
+provided as-is under the [MIT License](LICENSE). You run it against your own
+irreplaceable photos entirely at your own risk, and the author accepts no
+liability for lost, corrupted, or degraded data.
+
+Read this before you point it at an archive:
+
+- **Lossy DNG is lossy, and it is a one-way door.** The original raw cannot
+  be reconstructed from the DNG. If you delete an original and later decide
+  the conversion wasn't good enough, that image is gone in its original
+  quality, permanently.
+- **By default this script deletes nothing.** Originals are only ever read.
+  Every run leaves your `raw/` files exactly where they were, and that is
+  deliberate: the safe path is to convert, satisfy *yourself* that the DNGs
+  are good, and then delete the originals with your own hands, once.
+- **Verifying the outputs is your job, not the script's.** `--verify` audits
+  every DNG and is a good first gate, but it checks *structure* — that the
+  file parses, is lossy-compressed, has real dimensions, and isn't truncated.
+  It cannot tell you the picture looks right. Nothing here substitutes for
+  opening a real sample in Lightroom (or your editor of choice) and looking
+  at it, across a spread of cameras and file types in your archive.
+- **Have a backup that you have restored from.** An unverified backup is a
+  rumour. This tool is not a backup strategy.
+
+`--delete-originals` exists (it mirrors the Lightroom checkbox), but it is
+strictly opt-in, and on an archive you cannot re-shoot I'd suggest not using
+it: it removes each original the moment that one DNG passes validation, so
+you never get to review the finished set before the sources are gone. Convert
+first, `--verify`, look at the results, then delete on your own terms.
 
 ## The 10TB run
 
@@ -165,3 +197,10 @@ lossy-DNG relocation, the instance lock, `--background` / `--auto-background`,
 Lightroom preview-bundle exclusion, output validation, and `--verify` /
 `--verify --fix`. Output specs are checked with exiftool (main-image JPEG XL
 compression, embedded preview, macOS-readable).
+
+## License
+
+[MIT](LICENSE) — free to use, modify, and distribute, with **no warranty and
+no liability whatsoever**. See [No warranty — verify before you delete
+anything](#no-warranty--verify-before-you-delete-anything) before you run
+this against photos you care about.
