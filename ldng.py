@@ -485,6 +485,14 @@ def convert_one(args, job: Job, tmp_root: Path) -> tuple[Job, bool, str, int]:
         return (job, False, "cancelled", 0)
     if not job.src.exists():
         return (job, False, "source file disappeared mid-run (another process?)", 0)
+    try:
+        if job.src.stat().st_size == 0:
+            # Empty source: the converter would just emit its generic GPU
+            # warning and fail, which hides the real cause. Report it plainly.
+            return (job, False, "source file is 0 bytes (empty) — nothing to "
+                                "convert; restore the original and re-run", 0)
+    except OSError as e:
+        return (job, False, f"cannot read source: {e}", 0)
     if job.dst.exists():
         return (job, False, f"output appeared mid-run (another process?): {job.dst}", 0)
 
@@ -641,7 +649,10 @@ def sweep_strays(raw_dirs: list[Path], raw_ldng: dict[Path, Path],
     sibling ldng/ folder, so both hold the same number of files — an easy
     check that the job is fully done. Originals are NEVER moved or deleted
     here; strays stay in raw/ and only a copy is made. Runs only for raw/
-    dirs that had conversions this run or already have an ldng/ sibling."""
+    dirs that had conversions this run or already have an ldng/ sibling, and
+    runs even after a Ctrl-C so an interrupted pass still copies strays for
+    every folder it got through. Idempotent: skips any target already there,
+    so re-running is safe and repeated resumes progressively fill the tree."""
     copied = 0
     for rd in sorted(set(raw_dirs) | set(raw_ldng)):
         ldng = raw_ldng.get(rd, rd.parent / LDNG_DIR_NAME)
@@ -1042,7 +1053,12 @@ def main():
 
     if stats["moved"]:
         con.say(f"moved {stats['moved']} existing lossy DNG(s) from raw/ into ldng/")
-    if not args.delete_originals and not STOP.is_set():
+    # Sweep strays even after a Ctrl-C: it only copies missing strays into
+    # ldng/ folders that already exist, so an interrupted run still catches
+    # up every folder it finished scanning, and repeated resumes progressively
+    # complete the whole tree. (A folder whose ldng/ isn't there yet is simply
+    # skipped now and swept once its conversions land.)
+    if not args.delete_originals:
         sweep_strays(raw_dirs, raw_ldng, con)
     if not stats["queued"] and not stats["moved"]:
         print("nothing to do")
