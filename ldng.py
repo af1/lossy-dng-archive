@@ -478,6 +478,21 @@ class Job:
         self.size = src.stat().st_size
 
 
+def clean_converter_output(text: str) -> str:
+    """Tidy the Adobe DNG Converter's stderr/stdout for a failure message.
+    On some machines the converter prints a benign 'GPU ... disabled' warning
+    for every file; left in, it masquerades as the cause of an unrelated
+    failure (e.g. a truncated source). Strip that warning, keep the real
+    error text, and collapse whitespace."""
+    if not text:
+        return ""
+    # Drop the GPU warning whether or not it's wrapped in the converter's
+    # *** ... *** markers, then flatten remaining whitespace.
+    cleaned = re.sub(r"\*\*\*\s*GPU\b[^*]*?\bdisabled[^*]*?\*\*\*", "", text, flags=re.I)
+    cleaned = re.sub(r"GPU\b[^\n*]*?\bdisabled[^\n*]*", "", cleaned, flags=re.I)
+    return " ".join(cleaned.split())
+
+
 def convert_one(args, job: Job, tmp_root: Path) -> tuple[Job, bool, str, int]:
     """Convert job.src -> job.dst via a temp dir; atomic move into place.
     Returns (job, success, message, output_size)."""
@@ -526,7 +541,7 @@ def convert_one(args, job: Job, tmp_root: Path) -> tuple[Job, bool, str, int]:
             if PRIO:
                 PRIO.unregister(proc.pid)
         if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
-            msg = (stderr or stdout or "").strip().replace("\n", " ")
+            msg = clean_converter_output(stderr or stdout or "") or "no error output"
             return (job, False, f"exit={proc.returncode} {msg[:300]}", 0)
 
         err = validate_dng(tmp_out)
