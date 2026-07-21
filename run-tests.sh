@@ -27,6 +27,8 @@ check() { # check <description> <command...>
     if "$@" >/dev/null 2>&1; then ok "$desc"; else fail "$desc"; fi
 }
 
+no_match() { ! grep -q "$1"; }   # true when stdin contains no matching line
+
 is_lossy() { # MAIN image (SubfileType 0) compression is lossy JPEG (34892)
     # or JPEG XL (52546). Previews use JXL even in lossless DNGs, so only
     # the main-image IFD is meaningful.
@@ -332,6 +334,36 @@ out=$(run_ldng "$T9" --verify)
 check "tree verifies clean after fix"  grep -q "verify OK: all" <<<"$out"
 out=$(run_ldng "$T9" --fix 2>&1)
 check "--fix alone is rejected"        grep -q "only makes sense" <<<"$out"
+
+echo
+echo "=== t19: --verify --fix converts not-yet-lossy files sitting in ldng/ ==="
+T10="$TESTROOT/t10"
+mkdir -p "$T10/S/raw"
+cp "${FIXTURES[9]}" "$T10/S/raw/keep.ARW"
+run_ldng "$T10" --jobs 2 >/dev/null 2>&1                 # normal run -> ldng/keep.dng
+# the things an operator ends up hand-copying into ldng/:
+"$CONVERTER" -cr16.0 -p1 -d "$T10/S/ldng" -o hand.dng \
+    "${FIXTURES[10]}" >/dev/null 2>&1                    # a LOSSLESS dng
+cp "${FIXTURES[11]}" "$T10/S/ldng/loose.ARW"             # raw, no matching dng
+cp "${FIXTURES[12]}" "$T10/S/ldng/keep.ARW"              # raw shadowed by keep.dng
+head -c 50000 "${FIXTURES[7]}" > "$T10/S/ldng/scan.tif"  # legit stray copy
+
+out=$(run_ldng "$T10" --verify 2>&1)
+check "lossless dng flagged convertible" grep -q "CONVERTIBLE.*hand.dng" <<<"$out"
+check "lossless dng not called corrupt"  no_match "CORRUPT.*hand.dng" <<<"$out"
+check "loose raw flagged convertible"    grep -q "CONVERTIBLE.*loose.ARW" <<<"$out"
+check "stray tif ignored by verify"      no_match "scan.tif" <<<"$out"
+
+out=$(run_ldng "$T10" --verify --fix 2>&1)
+check "hand.dng converted in place"      grep -q "converted.*hand.dng" <<<"$out"
+check "hand.dng is now lossy"            is_lossy "$T10/S/ldng/hand.dng"
+check "loose raw gained a dng"           test -f "$T10/S/ldng/loose.dng"
+check "loose.dng is lossy"               is_lossy "$T10/S/ldng/loose.dng"
+check "loose raw itself kept"            test -f "$T10/S/ldng/loose.ARW"
+check "shadowed raw reported skipped"    grep -q "SKIPPED.*keep.ARW" <<<"$out"
+check "shadowed raw not deleted"         test -f "$T10/S/ldng/keep.ARW"
+check "pre-existing output untouched"    is_lossy "$T10/S/ldng/keep.dng"
+check "stray tif untouched"              test -f "$T10/S/ldng/scan.tif"
 
 echo
 echo "================================"

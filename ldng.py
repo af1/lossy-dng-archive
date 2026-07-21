@@ -151,10 +151,13 @@ def parse_args():
     p.add_argument("--verify", action="store_true",
                    help="Convert nothing: validate every DNG already in ldng/ "
                         "folders (structural corruption check, catches truncated "
-                        "files) and report the bad ones")
+                        "files) and report the bad ones, plus any file in ldng/ "
+                        "that is convertible but not lossy yet (a lossless DNG "
+                        "or a raw copied in by hand)")
     p.add_argument("--fix", action="store_true",
-                   help="With --verify: delete each corrupt output and re-encode "
-                        "it from its original on the spot")
+                   help="With --verify: re-encode each corrupt output from its "
+                        "original, and convert the not-yet-lossy files found in "
+                        "ldng/ on the spot")
     p.add_argument("--no-caffeinate", action="store_true",
                    help="Do not hold the system awake for the duration of the run")
     p.add_argument("--converter", default=CONVERTER,
@@ -214,12 +217,16 @@ def is_lossy_dng(path: Path) -> bool:
         return False
 
 
-def validate_dng(path: Path) -> "str | None":
+def validate_dng(path: Path, require_lossy: bool = True) -> "str | None":
     """Structural corruption check for a freshly converted DNG. Returns an
     error string, or None if the file looks sound: valid TIFF container, a
     main image IFD with lossy compression and real dimensions, and every
     strip/tile of image data lying fully inside the file (catches silent
-    truncation, e.g. an interrupted network write)."""
+    truncation, e.g. an interrupted network write).
+
+    require_lossy=False checks structure only, so a sound-but-lossless DNG
+    (e.g. one copied into ldng/ by hand) is not mistaken for corruption —
+    it is convertible, not broken."""
     try:
         size = path.stat().st_size
         with open(path, "rb") as f:
@@ -283,7 +290,7 @@ def validate_dng(path: Path) -> "str | None":
                 if subtype != 0:
                     continue
                 comp = (ints(ifd[259]) or [0])[0] if 259 in ifd else 1
-                if comp not in LOSSY_COMPRESSION:
+                if require_lossy and comp not in LOSSY_COMPRESSION:
                     return f"main image compression {comp} is not lossy"
                 w = (ints(ifd[256]) or [0])[0] if 256 in ifd else 0
                 h = (ints(ifd[257]) or [0])[0] if 257 in ifd else 0
@@ -505,6 +512,18 @@ def clean_converter_output(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def converter_cmd(args, work: Path, out_name: str, src: Path) -> list[str]:
+    """The Adobe DNG Converter invocation for one file: Lightroom-equivalent
+    settings, writing out_name into the temp dir work."""
+    cmd = (background_prefix() if args.background else []) + \
+          [args.converter, "-" + args.compat, "-lossy", "-p" + args.preview]
+    if not args.no_fastload:
+        cmd.append("-fl")
+    if args.side:
+        cmd += ["-side", str(args.side)]
+    return cmd + ["-d", str(work), "-o", out_name, str(src)]
+
+
 def convert_one(args, job: Job, tmp_root: Path) -> tuple[Job, bool, str, int]:
     """Convert job.src -> job.dst via a temp dir; atomic move into place.
     Returns (job, success, message, output_size)."""
@@ -526,14 +545,7 @@ def convert_one(args, job: Job, tmp_root: Path) -> tuple[Job, bool, str, int]:
     work = tmp_root / uuid.uuid4().hex
     work.mkdir(parents=True)
     tmp_out = work / job.dst.name
-
-    cmd = (background_prefix() if args.background else []) + \
-          [args.converter, "-" + args.compat, "-lossy", "-p" + args.preview]
-    if not args.no_fastload:
-        cmd.append("-fl")
-    if args.side:
-        cmd += ["-side", str(args.side)]
-    cmd += ["-d", str(work), "-o", job.dst.name, str(job.src)]
+    cmd = converter_cmd(args, work, job.dst.name, job.src)
 
     try:
         # new session: terminal Ctrl-C must not kill in-flight converters —
@@ -759,8 +771,12 @@ def sweep_strays(raw_dirs: list[Path], raw_ldng: dict[Path, Path],
 
 
 def verify_outputs(args, root: Path, con: Console) -> None:
-    """--verify: read-only audit of every DNG inside ldng/ folders."""
-    dngs: list[Path] = []
+    """--verify: read-only audit of every ldng/ folder. Reports outputs that
+    are corrupt, and separately any file in ldng/ that is convertible but not
+    lossy yet — a lossless DNG or a raw copied in by hand. Stray non-raw
+    files (TIFF/JPG/xmp/...) are ignored: the sweep puts them there on
+    purpose and the converter CLI cannot convert them anyway."""
+    cands: list[Path] = []
     ndirs = 0
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames
@@ -768,51 +784,69 @@ def verify_outputs(args, root: Path, con: Console) -> None:
                        and not d.lower().endswith(PRUNE_DIR_SUFFIXES)]
         p = Path(dirpath)
         ndirs += 1
-        con.status(f"verify scan: {ndirs} folders walked, {len(dngs)} outputs "
+        con.status(f"verify scan: {ndirs} folders walked, {len(cands)} outputs "
                    f"found — in {p.name or p}/")
         if p.name.lower() == LDNG_DIR_NAME:
-            dngs += [p / n for n in filenames
-                     if not n.startswith(".") and n.lower().endswith(".dng")]
-    dngs = sorted(set(dngs))
+            cands += [p / n for n in filenames
+                      if not n.startswith(".")
+                      and n.rsplit(".", 1)[-1].lower() in RAW_EXTS and "." in n]
+    cands = sorted(set(cands))
     con.clear()
-    print(f"verifying {len(dngs)} DNGs in ldng/ folders ...", flush=True)
+    print(f"verifying {len(cands)} DNG/raw file(s) in ldng/ folders ...", flush=True)
 
     bad: list[tuple[Path, str]] = []
+    todo: list[tuple[Path, str]] = []   # sound, but not a lossy DNG yet
     done = 0
     lk = threading.Lock()
 
     def check(f: Path):
         nonlocal done
-        err = validate_dng(f)
+        err = why = None
+        if f.suffix.lower() == ".dng":
+            # structure first: a sound-but-lossless DNG is convertible, not
+            # corrupt, and must never be treated as something to delete
+            err = validate_dng(f, require_lossy=False)
+            if not err and not is_lossy_dng(f):
+                why = "valid DNG but not lossy yet"
+        else:
+            why = f"{f.suffix.lstrip('.').lower()} source sitting in ldng/"
         with lk:
             done += 1
             if err:
                 bad.append((f, err))
                 con.say(f"CORRUPT: {f} ({err})")
-            con.status(f"verify: {done}/{len(dngs)} checked, {len(bad)} corrupt")
+            elif why:
+                todo.append((f, why))
+                con.say(f"CONVERTIBLE: {f} ({why})")
+            con.status(f"verify: {done}/{len(cands)} checked, {len(bad)} corrupt, "
+                       f"{len(todo)} convertible")
 
     with ThreadPoolExecutor(max_workers=max(4, args.jobs * 4)) as pool:
-        list(pool.map(check, dngs))
+        list(pool.map(check, cands))
     con.clear()
 
-    if not bad:
-        print(f"\nverify OK: all {len(dngs)} outputs in ldng/ folders are "
-              f"structurally valid")
+    if not bad and not todo:
+        print(f"\nverify OK: all {len(cands)} outputs in ldng/ folders are "
+              f"structurally valid lossy DNGs")
         return
 
-    state = root / STATE_DIR
-    state.mkdir(parents=True, exist_ok=True)
-    vlog = state / "verify-failures.log"
-    with open(vlog, "a") as fh:
-        for f, err in bad:
-            fh.write(f"{time.strftime('%F %T')}\t{f}\t{err}\n")
-    print(f"\nverify FAILED: {len(bad)} of {len(dngs)} outputs corrupt "
-          f"(logged to {vlog})")
+    if bad:
+        state = root / STATE_DIR
+        state.mkdir(parents=True, exist_ok=True)
+        vlog = state / "verify-failures.log"
+        with open(vlog, "a") as fh:
+            for f, err in bad:
+                fh.write(f"{time.strftime('%F %T')}\t{f}\t{err}\n")
+        print(f"\nverify FAILED: {len(bad)} of {len(cands)} outputs corrupt "
+              f"(logged to {vlog})")
+    if todo:
+        print(f"\n{len(todo)} file(s) in ldng/ are convertible but not lossy "
+              f"DNGs yet")
     if not args.fix:
-        print("run again with --verify --fix to delete the corrupt outputs and "
-              "re-encode them from the originals")
+        print("run again with --verify --fix to re-encode the corrupt outputs "
+              "from their originals and convert the not-yet-lossy files")
         sys.exit(1)
-    fix_corrupt(args, root, con, [f for f, _ in bad])
+    fix_corrupt(args, root, con, [f for f, _ in bad], [f for f, _ in todo])
 
 
 def find_source_for(dst: Path) -> "Path | None":
@@ -834,10 +868,57 @@ def find_source_for(dst: Path) -> "Path | None":
     return sorted(cands, key=lambda f: (f.suffix.lower() == ".dng", str(f)))[0]
 
 
-def fix_corrupt(args, root: Path, con: Console, bad: list[Path]) -> None:
-    """--verify --fix: remove corrupt outputs and re-encode from originals.
-    Anything unrecoverable is scrubbed from the manifest so a normal run
-    will pick it up again once a source exists."""
+def convert_to_lossy_in_place(args, path: Path,
+                              tmp_root: Path) -> tuple[bool, str, int]:
+    """Convert a file already sitting inside an ldng/ folder into a lossy DNG
+    in that same folder — for sources put there by hand. A lossless DNG
+    replaces itself; a raw of another extension gains a .dng beside it and
+    the raw itself is left alone (never deleted). Written to a temp dir and
+    moved in atomically, so a failure leaves the existing file untouched.
+    Returns (status, message, output_size) where status is "ok", "skip"
+    (nothing to do / needs a human, not an error) or "fail"."""
+    target = path.parent / (path.stem + ".dng")
+    if target != path and target.exists():
+        return ("skip", f"{target.name} is already here, so this raw is a "
+                        f"leftover duplicate; leaving {path.name} in place", 0)
+    work = tmp_root / uuid.uuid4().hex
+    work.mkdir(parents=True)
+    tmp_out = work / target.name
+    try:
+        proc = subprocess.Popen(converter_cmd(args, work, target.name, path),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        try:
+            stdout, stderr = proc.communicate(timeout=1800)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return ("fail", "timeout after 1800s", 0)
+        if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
+            msg = clean_converter_output(stderr or stdout or "") or "no error output"
+            return ("fail", f"exit={proc.returncode} {msg[:300]}", 0)
+        err = validate_dng(tmp_out)
+        if err:
+            return ("fail", f"output failed validation ({err}); left unchanged", 0)
+        out_size = tmp_out.stat().st_size
+        os.replace(tmp_out, target)
+        return ("ok", "", out_size)
+    except Exception as e:
+        return ("fail", f"{type(e).__name__}: {e}", 0)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def fix_corrupt(args, root: Path, con: Console, bad: list[Path],
+                convertible: "list[Path] | None" = None) -> None:
+    """--verify --fix: re-encode corrupt outputs from their originals, and
+    convert any not-yet-lossy file found in an ldng/ folder. A corrupt output
+    is deleted only once an original to rebuild it from has been found; with
+    no original it is renamed to <name>.corrupt rather than destroyed, which
+    also frees the .dng name for a future rebuild. Anything unrecoverable is
+    scrubbed from the manifest so a normal run picks it up once a source
+    exists."""
+    convertible = convertible or []
     state_dir = root / STATE_DIR
     lock_path = acquire_lock(state_dir)
     atexit.register(lambda p=lock_path: p.unlink(missing_ok=True))
@@ -848,13 +929,25 @@ def fix_corrupt(args, root: Path, con: Console, bad: list[Path]) -> None:
     redo: list[Job] = []
     unrecoverable: list[Path] = []
     for f in bad:
-        f.unlink(missing_ok=True)
         src = find_source_for(f)
         if src is None:
+            # Nothing to rebuild from, so don't destroy what may be the only
+            # surviving rendition of the frame: park it under a .corrupt
+            # suffix. That keeps the bytes for inspection and frees the .dng
+            # name, so a normal run regenerates it once the original is back
+            # (an output left sitting there would block that).
+            keep = f.with_name(f.name + ".corrupt")
+            try:
+                os.replace(f, keep)
+                note = f"set aside as {keep.name}"
+            except OSError as e:
+                note = f"could not set it aside ({e}); left in place"
             unrecoverable.append(f)
-            con.say(f"UNRECOVERABLE: {f} — no original found to re-encode from")
-        else:
-            redo.append(Job(root, src))
+            con.say(f"UNRECOVERABLE: {f} — no original found to re-encode "
+                    f"from; {note}")
+            continue
+        f.unlink(missing_ok=True)
+        redo.append(Job(root, src))
 
     fixed = failed = 0
     if redo:
@@ -877,12 +970,38 @@ def fix_corrupt(args, root: Path, con: Console, bad: list[Path]) -> None:
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             list(pool.map(one, redo))
 
+    converted = conv_failed = conv_skipped = 0
+    if convertible:
+        print(f"converting {len(convertible)} file(s) already in ldng/ to "
+              f"lossy DNG ...", flush=True)
+        clk = threading.Lock()
+
+        def one_convertible(f: Path):
+            nonlocal converted, conv_failed, conv_skipped
+            status, msg, out_size = convert_to_lossy_in_place(args, f, tmp_root)
+            with clk:
+                if status == "ok":
+                    converted += 1
+                    con.say(f"converted {f}  ({human(out_size)})")
+                elif status == "skip":
+                    # nothing broken, but needs a human to decide
+                    conv_skipped += 1
+                    con.say(f"SKIPPED {f} ({msg})")
+                else:
+                    conv_failed += 1
+                    con.say(f"FAILED to convert {f} ({msg})")
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            list(pool.map(one_convertible, convertible))
+
     if unrecoverable:
         scrub_manifest(state_dir / "manifest.txt", root, unrecoverable, con)
     shutil.rmtree(tmp_root, ignore_errors=True)
     print(f"\nfix done: {fixed} re-encoded, {failed} re-encode failures, "
-          f"{len(unrecoverable)} removed from the manifest for a future run")
-    if failed or unrecoverable:
+          f"{converted} converted in ldng/, {conv_failed} convert failures, "
+          f"{conv_skipped} skipped for review, {len(unrecoverable)} left in "
+          f"place and removed from the manifest for a future run")
+    if failed or conv_failed or unrecoverable:
         sys.exit(1)
 
 

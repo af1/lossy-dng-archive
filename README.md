@@ -121,12 +121,22 @@ python3 ldng.py /Volumes/Archive --verify
 - **`--verify` audits after the fact:** converts nothing, re-reads every
   DNG in every `ldng/` folder and runs the same structural check against
   each (parallel readers). Corrupt files are listed, logged to
-  `.ldng-state/verify-failures.log`, and the run exits non-zero.
+  `.ldng-state/verify-failures.log`, and the run exits non-zero. It also
+  flags anything in `ldng/` that is *convertible but not lossy yet* — a
+  lossless DNG or a raw you copied in by hand — as `CONVERTIBLE` rather
+  than corrupt, so it is never mistaken for something to delete. Stray
+  non-raw files (TIFF/JPG/xmp) are ignored: the sweep puts them there on
+  purpose and the converter CLI cannot convert them anyway.
 - **`--verify --fix` repairs what it finds:** each corrupt output is
-  deleted and immediately re-encoded from its original (located in the
-  sibling `raw/` or loose next to `ldng/`). Outputs with no surviving
-  original are removed and scrubbed from the manifest so a future run
-  retries them once a source exists.
+  re-encoded from its original (located in the sibling `raw/` or loose
+  next to `ldng/`), and each `CONVERTIBLE` file is converted to a lossy
+  DNG in place — a lossless DNG replaces itself, a stray raw gains a
+  `.dng` beside it and is itself left alone. A raw whose `.dng` already
+  exists is reported `SKIPPED` for you to resolve, not deleted.
+  A corrupt output is deleted only once an original to rebuild from has
+  been found; with no original it is renamed to `<name>.corrupt` rather
+  than destroyed, which also frees the `.dng` name so a future run can
+  regenerate it once a source exists.
 - **Failures** (corrupt/unsupported files) are logged to
   `ROOT/.ldng-state/failures.log`, don't stop the run, and are retried on the
   next run.
