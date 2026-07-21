@@ -423,6 +423,18 @@ def human(n: float) -> str:
     return f"{n:.1f}PB"
 
 
+def human_eta(hours: float) -> str:
+    """A readable ETA that doesn't collapse to '0.0h' on short jobs."""
+    secs = max(0.0, hours) * 3600
+    if secs < 90:
+        return "<2m"
+    if secs < 3600:
+        return f"{secs / 60:.0f}m"
+    if secs < 36 * 3600:
+        return f"{secs / 3600:.1f}h"
+    return f"{secs / 86400:.1f}d"
+
+
 class Console:
     """All output goes through here so the in-place scan status line and the
     per-file conversion lines don't garble each other. On a terminal the
@@ -611,6 +623,49 @@ def resolve_group(root: Path, files: set[Path], done_rels: set[str],
     return moves, srcs
 
 
+def estimate_workload(root: Path, exts: set[str], done_rels: set[str],
+                      stats: dict, done_evt: threading.Event) -> None:
+    """Fast metadata-only walk (no conversion) to size the remaining work,
+    so an ETA can appear early. The real scan is throttled to the converter's
+    pace by backpressure, so on its own it can't reveal the total until the
+    very end; this runs alongside it, touching only stats['est_bytes'] /
+    stats['est_files'], and sets done_evt when the total is final. Rough by
+    design: it skips already-done frames but ignores dup/lossy-DNG nuances."""
+    total = files = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            if STOP.is_set():
+                return
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".")
+                           and d.lower() not in PRUNE_DIR_NAMES
+                           and not d.lower().endswith(PRUNE_DIR_SUFFIXES)]
+            p = Path(dirpath)
+            for name in filenames:
+                if name.startswith("."):
+                    continue
+                ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+                if ext not in exts:
+                    continue
+                src = p / name
+                rel = str(src.relative_to(root))
+                dst_rel = str((ldng_dir_of(src, root) / (src.stem + ".dng"))
+                              .relative_to(root))
+                if rel in done_rels or dst_rel in done_rels:
+                    continue
+                try:
+                    total += src.stat().st_size
+                    files += 1
+                except OSError:
+                    pass
+            stats["est_bytes"] = total
+            stats["est_files"] = files
+    finally:
+        stats["est_bytes"] = total
+        stats["est_files"] = files
+        done_evt.set()
+
+
 def scan(root: Path, exts: set[str], done_rels: set[str], stats: dict,
          con: Console, emit_move, emit_src) -> list[Path]:
     """Walk the tree, resolving each folder as soon as it is complete and
@@ -638,9 +693,18 @@ def scan(root: Path, exts: set[str], done_rels: set[str], stats: dict,
         p = Path(dirpath)
         flush(p)
         stats["dirs"] += 1
+        extra = ""
+        if stats["est_bytes"]:
+            extra = f", ~{human(stats['est_bytes'])} in {stats['est_files']} files to do"
+            done = stats["ok"] + stats["failed"]
+            elapsed = time.time() - con.t0
+            if done >= 5 and elapsed > 0 and stats["done_bytes"]:
+                rate = stats["done_bytes"] / elapsed
+                left = max(0, stats["est_bytes"] - stats["done_bytes"])
+                extra += f", eta ~{human_eta(left / rate / 3600)}"
         con.status(f"scanning: {stats['dirs']} folders walked, "
                    f"{stats['found']} candidates, {stats['ok'] + stats['failed']} "
-                   f"converted so far — in {p.name or p}/")
+                   f"converted{extra} — in {p.name or p}/")
         if p.name.lower() == RAW_DIR_NAME and p != root:
             raw_dirs.append(p)
         for name in filenames:
@@ -880,7 +944,8 @@ def main():
     stats = {k: 0 for k in ("dirs", "found", "skipped", "already_lossy", "dupes",
                             "warned", "nonraw", "queued", "queued_bytes", "moved",
                             "ok", "failed", "done_bytes", "saved_bytes",
-                            "converted_src_bytes")}
+                            "converted_src_bytes", "est_bytes", "est_files")}
+    est_done = threading.Event()      # set once the ETA workload estimate is final
     raw_ldng: dict[Path, Path] = {}   # raw dir -> its ldng dir (for the sweep)
     scanning = threading.Event()
     scanning.set()
@@ -1002,11 +1067,18 @@ def main():
                 rate = stats["done_bytes"] / elapsed if elapsed else 0
                 avg = (f"{stats['saved_bytes'] / stats['converted_src_bytes'] * 100:.0f}%"
                        if stats["converted_src_bytes"] else "n/a")
-                if scanning.is_set():
-                    eta = "eta pending (still scanning)"
-                else:
+                if not scanning.is_set():
+                    # scan finished: queued_bytes is the exact remaining work
                     left = stats["queued_bytes"] - stats["done_bytes"]
-                    eta = f"eta {left / rate / 3600:.1f}h" if rate else "eta ?"
+                    eta = f"eta {human_eta(left / rate / 3600)}" if rate else "eta ?"
+                elif stats["est_bytes"] and rate:
+                    # still scanning: lean on the background estimate; mark it
+                    # rough until the estimate walk has covered the whole tree
+                    left = max(0, stats["est_bytes"] - stats["done_bytes"])
+                    eta = (f"eta ~{human_eta(left / rate / 3600)}"
+                           f"{'' if est_done.is_set() else ' (rough, refining)'}")
+                else:
+                    eta = "eta pending (estimating)"
                 con.say(f"[{n}/{total}] ok={stats['ok']} failed={stats['failed']} "
                         f"{human(rate)}/s  saved {human(stats['saved_bytes'])} "
                         f"(avg {avg} smaller)  {eta}")
@@ -1050,6 +1122,9 @@ def main():
         q.put(job)  # blocks when converters are behind: natural backpressure
 
     print(f"scanning {root} (conversion starts immediately) ...", flush=True)
+    threading.Thread(target=estimate_workload,
+                     args=(root, exts, done_rels, stats, est_done),
+                     daemon=True).start()
     raw_dirs = scan(root, exts, done_rels, stats, con, emit_move, emit_src)
     scanning.clear()
     con.clear()
